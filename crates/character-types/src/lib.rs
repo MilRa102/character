@@ -50,7 +50,7 @@ pub enum Mode {
     /// System events only, the microphone is never opened.
     #[default]
     EventsOnly,
-    /// Wake-word, STT and TTS are enabled.
+    /// Voice input and output are enabled; microphone capture remains push-to-talk.
     Voice,
 }
 

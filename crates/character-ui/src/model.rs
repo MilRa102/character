@@ -5,51 +5,6 @@ use character_types::{Emotion, State};
 
 pub const FOLD_AFTER: Duration = Duration::from_secs(12);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ManualEvent {
-    Message,
-    Success,
-    Rest,
-}
-
-impl ManualEvent {
-    pub const ALL: [Self; 3] = [Self::Message, Self::Success, Self::Rest];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Message => "Новое",
-            Self::Success => "Готово",
-            Self::Rest => "Отдых",
-        }
-    }
-
-    pub const fn reaction(self) -> (Emotion, Tooltip) {
-        match self {
-            Self::Message => (
-                Emotion::Curious,
-                Tooltip {
-                    title: "Что-то новое",
-                    body: "Пришло демо-сообщение. Посмотрим вместе?",
-                },
-            ),
-            Self::Success => (
-                Emotion::Happy,
-                Tooltip {
-                    title: "Готово!",
-                    body: "Демо завершено — никаких действий в системе не выполнялось.",
-                },
-            ),
-            Self::Rest => (
-                Emotion::Sleepy,
-                Tooltip {
-                    title: "Тихая минутка",
-                    body: "Немного отдыха? Я буду рядом, когда понадоблюсь.",
-                },
-            ),
-        }
-    }
-}
-
 pub const fn network_reaction(reaction: NetworkReaction) -> (Emotion, Tooltip) {
     match reaction {
         NetworkReaction::Disconnected => (
@@ -78,7 +33,6 @@ pub struct Tooltip {
 #[derive(Debug, Clone, Copy)]
 pub enum Input {
     Toggle,
-    Manual(ManualEvent),
     Network(NetworkReaction),
     PointerEntered,
     PointerLeft,
@@ -124,13 +78,6 @@ impl Drawer {
             Input::Toggle if self.expanded() => self.fold(),
             Input::Toggle => {
                 self.state = State::Idle;
-                self.arm_timeout(now);
-            }
-            Input::Manual(event) => {
-                let (emotion, tooltip) = event.reaction();
-                self.state = State::Idle;
-                self.emotion = emotion;
-                self.tooltip = Some(tooltip);
                 self.arm_timeout(now);
             }
             Input::Network(reaction) => {
@@ -186,25 +133,6 @@ mod tests {
     }
 
     #[test]
-    fn manual_events_open_the_drawer_and_replace_the_reaction() {
-        let mut drawer = Drawer::default();
-        let now = Instant::now();
-        for event in ManualEvent::ALL {
-            drawer.update(Input::Manual(event), now);
-            let (emotion, tooltip) = event.reaction();
-            assert!(drawer.expanded());
-            assert_eq!(drawer.emotion, emotion);
-            assert_eq!(drawer.tooltip, Some(tooltip));
-            assert_eq!(drawer.deadline, Some(now + FOLD_AFTER));
-        }
-        let emotions: std::collections::HashSet<_> = ManualEvent::ALL
-            .map(|event| event.reaction().0)
-            .into_iter()
-            .collect();
-        assert_eq!(emotions.len(), 3);
-    }
-
-    #[test]
     fn network_reactions_open_the_drawer_with_connectivity_tooltips() {
         let mut drawer = Drawer::default();
         let now = Instant::now();
@@ -229,7 +157,7 @@ mod tests {
     fn folds_at_the_exact_deadline_and_clears_the_tooltip() {
         let mut drawer = Drawer::default();
         let now = Instant::now();
-        drawer.update(Input::Manual(ManualEvent::Message), now);
+        drawer.update(Input::Toggle, now);
         drawer.update(Input::Tick(now + FOLD_AFTER - Duration::from_nanos(1)), now);
         assert!(drawer.expanded());
         drawer.update(Input::Tick(now + FOLD_AFTER), now);
@@ -245,8 +173,11 @@ mod tests {
     fn new_events_restart_the_timeout_and_stale_ticks_do_not_fold() {
         let mut drawer = Drawer::default();
         let now = Instant::now();
-        drawer.update(Input::Manual(ManualEvent::Message), now);
-        drawer.update(Input::Manual(ManualEvent::Success), now + FOLD_AFTER / 2);
+        drawer.update(Input::Network(NetworkReaction::Disconnected), now);
+        drawer.update(
+            Input::Network(NetworkReaction::Connected),
+            now + FOLD_AFTER / 2,
+        );
         drawer.update(Input::Tick(now + FOLD_AFTER), now);
         assert!(drawer.expanded());
         drawer.update(Input::Tick(now + FOLD_AFTER * 2), now);
@@ -259,7 +190,6 @@ mod tests {
         let now = Instant::now();
         drawer.update(Input::PointerEntered, now);
         drawer.update(Input::Toggle, now);
-        drawer.update(Input::Manual(ManualEvent::Rest), now);
         drawer.update(Input::Tick(now + FOLD_AFTER * 2), now);
         assert!(drawer.expanded());
         assert!(drawer.deadline.is_none());
@@ -271,10 +201,10 @@ mod tests {
     }
 
     #[test]
-    fn manual_fold_does_not_leave_a_timer_running() {
+    fn folding_does_not_leave_a_timer_running() {
         let mut drawer = Drawer::default();
         let now = Instant::now();
-        drawer.update(Input::Manual(ManualEvent::Message), now);
+        drawer.update(Input::Toggle, now);
         drawer.update(Input::Toggle, now);
         drawer.update(Input::PointerLeft, now);
         assert!(!drawer.expanded());

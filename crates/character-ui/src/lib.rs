@@ -1,4 +1,4 @@
-//! Character's layer-shell drawer, with explicit push-to-talk voice interaction.
+//! Character's layer-shell drawer, with push-to-talk voice interaction.
 
 mod mascot;
 mod model;
@@ -24,13 +24,12 @@ use cosmic::{
     },
     widget::{self, button, column, container, row, text},
 };
-use model::{Drawer, Input, ManualEvent};
+use model::{Drawer, Input};
 
 struct NetworkWatcher;
 
 ///
-/// Network connectivity is monitored; microphone access remains disabled until voice mode
-/// is explicitly enabled.
+/// Network connectivity is monitored; audio is captured only while push-to-talk is held.
 pub fn run() -> iced::Result {
     cosmic::app::run::<Character>(
         Settings::default()
@@ -46,10 +45,11 @@ struct Character {
     policy: character_core::Core,
     surface: window::Id,
     drawer: Drawer,
-    mode: Mode,
     recording: Option<Recording>,
     voice_config: Option<VoiceConfig>,
     voice_busy: bool,
+    motion_phase: u8,
+    blink_phase: u16,
     status: String,
     transcript: Option<String>,
     answer: Option<String>,
@@ -61,9 +61,9 @@ enum Message {
     Input(Input),
     NetworkStatus(NetworkStatus),
     Pointer { surface: window::Id, inside: bool },
-    ToggleVoice,
     StartRecording,
     StopRecording,
+    AnimationTick,
     VoiceComplete(Result<VoiceReply, String>),
     SpeechComplete(Result<(), String>),
     Quit,
@@ -89,6 +89,7 @@ impl Character {
         let recording_config = config.clone();
         let model = config.ollama_model.clone();
         self.voice_busy = true;
+        self.motion_phase = 0;
         self.status = "Transcribing and waiting for the local model…".into();
         Task::perform(
             async move {
@@ -159,18 +160,19 @@ impl Application for Character {
         let surface = window::Id::unique();
         let drawer = Drawer::default();
         let task = get_layer_surface(surface_settings(surface, drawer.size()));
-        tracing::info!("starting drawer; microphone is off until voice mode is explicitly enabled");
+        tracing::info!("starting drawer; audio is captured only while push-to-talk is held");
         (
             Self {
                 core,
-                policy: character_core::Core::new(Mode::default()),
+                policy: character_core::Core::new(Mode::Voice),
                 surface,
                 drawer,
-                mode: Mode::EventsOnly,
                 recording: None,
                 voice_config: None,
                 voice_busy: false,
-                status: "Microphone off".into(),
+                motion_phase: 0,
+                blink_phase: 0,
+                status: "Удерживайте микрофон, чтобы говорить".into(),
                 transcript: None,
                 answer: None,
                 history: Vec::new(),
@@ -182,20 +184,11 @@ impl Application for Character {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Quit => iced::exit(),
-            Message::ToggleVoice => {
-                if self.mode == Mode::Voice {
-                    self.mode = Mode::EventsOnly;
-                    self.recording = None;
-                    self.voice_config = None;
-                    self.status = "Microphone off".into();
-                } else {
-                    self.mode = Mode::Voice;
-                    self.status = "Hold the button to talk".into();
-                }
-                Task::none()
-            }
             Message::StartRecording => {
-                if self.mode != Mode::Voice || self.voice_busy || self.recording.is_some() {
+                if !self.policy.mode().allows_microphone()
+                    || self.voice_busy
+                    || self.recording.is_some()
+                {
                     return Task::none();
                 }
                 let config = VoiceConfig::from_env();
@@ -203,7 +196,8 @@ impl Application for Character {
                     Ok(recording) => {
                         self.voice_config = Some(config);
                         self.recording = Some(recording);
-                        self.status = "Listening — release to send".into();
+                        self.motion_phase = 0;
+                        self.status = "Слушаю — отпустите, чтобы отправить".into();
                     }
                     Err(error) => {
                         self.status = error.to_string();
@@ -213,6 +207,11 @@ impl Application for Character {
                 Task::none()
             }
             Message::StopRecording => self.finish_recording(),
+            Message::AnimationTick => {
+                self.motion_phase = (self.motion_phase + 1) % mascot::ANIMATION_PHASES;
+                self.blink_phase = (self.blink_phase + 1) % mascot::BLINK_PERIOD;
+                Task::none()
+            }
             Message::VoiceComplete(result) => match result {
                 Ok(reply) => {
                     self.history
@@ -290,9 +289,6 @@ impl Application for Character {
             Message::Input(input) => {
                 let old_size = self.drawer.size();
                 self.drawer.update(input, Instant::now());
-                if let Input::Manual(event) = input {
-                    tracing::info!(?event, emotion = ?self.drawer.emotion, "manual demo event");
-                }
                 let size = self.drawer.size();
                 if old_size != size {
                     tracing::debug!(state = ?self.drawer.state, ?size, "drawer resized");
@@ -310,6 +306,11 @@ impl Application for Character {
         let timeout = if self.drawer.deadline.is_some() {
             iced::time::every(Duration::from_millis(250))
                 .map(|now| Message::Input(Input::Tick(now)))
+        } else {
+            Subscription::none()
+        };
+        let animation = if self.drawer.expanded() {
+            iced::time::every(Duration::from_millis(33)).map(|_| Message::AnimationTick)
         } else {
             Subscription::none()
         };
@@ -337,7 +338,7 @@ impl Application for Character {
                 )
             })
         };
-        Subscription::batch([pointer, timeout, network])
+        Subscription::batch([pointer, timeout, network, animation])
     }
 
     fn on_close_requested(&self, id: window::Id) -> Option<Message> {
@@ -351,34 +352,26 @@ impl Application for Character {
     fn view_window(&self, _id: window::Id) -> Element<'_, Message> {
         let accent = mascot::accent(self.drawer.emotion);
         let content: Element<'_, Message> = if self.drawer.expanded() {
-            let microphone_status = if self.recording.is_some() {
-                "Microphone active"
-            } else if self.mode == Mode::Voice {
-                "Voice enabled"
-            } else {
-                "Microphone off"
-            };
-            let voice_toggle = button::standard(if self.mode == Mode::Voice {
-                "Микрофон: вкл."
-            } else {
-                "Микрофон: выкл."
-            })
-            .on_press_maybe(
-                (!self.voice_busy && self.recording.is_none()).then_some(Message::ToggleVoice),
-            );
             let recording = self.recording.is_some();
             let microphone_button = widget::MouseArea::new(
-                container(text::body("🎙").class(cosmic::theme::Text::Color(Color::WHITE)))
-                    .width(Length::Fixed(44.0))
-                    .height(Length::Fixed(44.0))
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill)
+                container(
+                    container(
+                        widget::svg::Svg::new(widget::svg::Handle::from_memory(
+                            &include_bytes!("../assets/microphone.svg")[..],
+                        ))
+                        .width(22)
+                        .height(22),
+                    )
+                    .width(Length::Fixed(38.0))
+                    .height(Length::Fixed(38.0))
+                    .center_x(Length::Fixed(38.0))
+                    .center_y(Length::Fixed(38.0))
                     .style(move |_| container::Style {
                         background: Some(
                             if recording {
-                                Color::from_rgb8(26, 176, 113)
+                                Color::from_rgba8(26, 176, 113, 0.24)
                             } else {
-                                Color::from_rgb8(60, 70, 88)
+                                Color::from_rgb8(17, 29, 47)
                             }
                             .into(),
                         ),
@@ -386,22 +379,45 @@ impl Application for Character {
                             color: if recording {
                                 Color::from_rgb8(78, 238, 164)
                             } else {
-                                Color::from_rgb8(99, 112, 137)
+                                Color::from_rgba8(85, 231, 233, 0.55)
                             },
                             width: 1.0,
-                            radius: 22.0.into(),
+                            radius: 19.0.into(),
                         },
                         ..Default::default()
                     }),
+                )
+                .width(Length::Fixed(52.0))
+                .height(Length::Fixed(52.0))
+                .center_x(Length::Fixed(52.0))
+                .center_y(Length::Fixed(52.0))
+                .style(move |_| container::Style {
+                    background: Some(
+                        if recording {
+                            Color::from_rgba8(37, 220, 147, 0.16)
+                        } else {
+                            Color::from_rgba8(85, 231, 233, 0.07)
+                        }
+                        .into(),
+                    ),
+                    border: Border {
+                        color: if recording {
+                            Color::from_rgba8(78, 238, 164, 0.95)
+                        } else {
+                            Color::from_rgba8(85, 231, 233, 0.5)
+                        },
+                        width: if recording { 1.8 } else { 1.2 },
+                        radius: 26.0.into(),
+                    },
+                    ..Default::default()
+                }),
             )
             .on_press(Message::StartRecording)
             .on_release(Message::StopRecording)
             .on_exit(Message::StopRecording);
             let header = row([])
                 .push(text::heading("Fen"))
-                .push(text::caption("ДЕМО-РЕЖИМ").class(cosmic::theme::Text::Color(accent)))
                 .push(widget::Space::new().width(Length::Fill))
-                .push(voice_toggle)
                 .push(microphone_button)
                 .push(button::text("Свернуть").on_press(Message::Input(Input::Toggle)))
                 .push(button::text("Выход").on_press(Message::Quit))
@@ -450,27 +466,44 @@ impl Application for Character {
                 })
                 .into(),
             };
+            let mut mascot_widget = iced::widget::Stack::new().push(
+                widget::image::Image::new(mascot::image(self.drawer.emotion))
+                    .width(176)
+                    .height(158)
+                    .scale(mascot::breath_scale(self.motion_phase))
+                    .content_fit(iced::ContentFit::Contain),
+            );
+            mascot_widget = mascot_widget.push(
+                widget::Canvas::new(mascot::Blink {
+                    emotion: self.drawer.emotion,
+                    phase: self.blink_phase,
+                })
+                .width(176)
+                .height(158),
+            );
+            let motion = if self.recording.is_some() {
+                Some(mascot::MotionState::Listening)
+            } else if self.voice_busy {
+                Some(mascot::MotionState::Thinking)
+            } else {
+                None
+            };
+            if let Some(state) = motion {
+                mascot_widget = mascot_widget.push(
+                    widget::Canvas::new(mascot::Motion {
+                        state,
+                        phase: self.motion_phase,
+                    })
+                    .width(176)
+                    .height(158),
+                );
+            }
+
             let portrait = row([])
-                .push(
-                    widget::image::Image::new(mascot::image(self.drawer.emotion))
-                        .width(176)
-                        .height(158)
-                        .content_fit(iced::ContentFit::Contain),
-                )
+                .push(mascot_widget)
                 .push(bubble)
                 .align_y(Alignment::Center)
                 .spacing(16);
-            let demo_controls =
-                ManualEvent::ALL
-                    .into_iter()
-                    .fold(row([]).spacing(10), |row, event| {
-                        row.push(
-                            button::standard(event.label())
-                                .on_press(Message::Input(Input::Manual(event)))
-                                .width(Length::Fill),
-                        )
-                    });
-
             let mut dialog = column([]).spacing(4);
             if let Some(transcript) = &self.transcript {
                 dialog = dialog
@@ -487,13 +520,7 @@ impl Application for Character {
                 .push(header)
                 .push(portrait)
                 .push(
-                    text::caption("ДЕМО-СОБЫТИЯ")
-                        .class(cosmic::theme::Text::Color(Color::from_rgb8(142, 160, 185))),
-                )
-                .push(demo_controls)
-                .push(
                     row([])
-                        .push(text::caption(microphone_status))
                         .push(widget::Space::new().width(Length::Fill))
                         .push(text::caption(self.status.clone()))
                         .spacing(8),
@@ -594,20 +621,10 @@ mod tests {
     }
 
     #[test]
-    fn voice_mode_requires_an_explicit_toggle_and_starts_with_microphone_off() {
-        let (mut app, _) = Character::init(Core::default(), ());
-        assert_eq!(app.mode, Mode::EventsOnly);
+    fn voice_mode_is_ready_by_default_without_opening_the_microphone() {
+        let (app, _) = Character::init(Core::default(), ());
+        assert_eq!(app.policy.mode(), Mode::Voice);
         assert!(app.recording.is_none());
-
-        let _ = app.update(Message::StartRecording);
-        assert!(app.recording.is_none());
-
-        let _ = app.update(Message::ToggleVoice);
-        assert_eq!(app.mode, Mode::Voice);
-        assert!(app.recording.is_none());
-
-        let _ = app.update(Message::ToggleVoice);
-        assert_eq!(app.mode, Mode::EventsOnly);
-        assert!(app.recording.is_none());
+        assert_eq!(app.status, "Удерживайте микрофон, чтобы говорить");
     }
 }

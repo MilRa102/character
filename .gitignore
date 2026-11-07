@@ -20,6 +20,12 @@ rustc-ice-*.txt
 dist/
 *.AppImage
 
+# Downloaded third-party VRM sample for the isolated renderer prototype
+/apps/character-bevy-prototype/assets/Seed-san.vrm
+
+# Python bytecode for the procedural Fen model
+/apps/character-bevy-prototype/tools/__pycache__/
+
 # RustRover
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
 #  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore
